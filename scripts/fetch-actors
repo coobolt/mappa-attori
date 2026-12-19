@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""
+Scarica i 1000 attori piu' famosi da Wikidata + statistiche di Wikipedia
+e li salva in data/actors.geojson.
+
+Uso (dalla cartella del progetto):   python3 scripts/fetch-actors
+
+Usa solo la libreria standard di Python: niente da installare.
+Le risposte vengono salvate in data/cache: se lo rilanci, non riscarica tutto.
+Per ripartire da zero cancella la cartella data/cache.
+"""
+import datetime
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DATA = os.path.join(ROOT, "data")
+CACHE = os.path.join(DATA, "cache")
+VIEWS_CACHE = os.path.join(CACHE, "pageviews")
+
+SPARQL = "https://query.wikidata.org/sparql"
+PAGEVIEWS = "https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/en.wikipedia/all-access/user"
+UA = "ActorsWorldMap/1.0 (personal non-commercial project; Python urllib)"
+
+# Occupazioni (verificate su Wikidata): attore, attore cinematografico, attore televisivo.
+# Attore teatrale (Q2259451) e doppiatore (Q2405480) NON bastano da soli per entrare.
+ACTING = ["Q33999", "Q10800557", "Q10798782"]
+ACTING_ALL = set(ACTING) | {"Q2259451", "Q2405480"}
+
+N_CANDIDATES = 3000
+N_FINAL = 1000
+MIN_SITELINKS = 30
+REQUESTS_PER_SECOND = 3
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+def http_get(url, accept="application/json", tries=5):
+    """Scarica un URL, riprovando con pazienza se il server e' occupato."""
+    for attempt in range(tries):
+        req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": accept})
+        try:
+            with urllib.request.urlopen(req, timeout=90) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return 404, b""
+            if e.code in (429, 500, 502, 503, 504) and attempt < tries - 1:
+                wait = int(e.headers.get("Retry-After") or 0) or 5 * (attempt + 1)
+                log(f"   server occupato ({e.code}), aspetto {wait}s...")
+                time.sleep(wait)
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError) as e:
+            if attempt < tries - 1:
+                log(f"   errore di rete ({e}), riprovo...")
+                time.sleep(5 * (attempt + 1))
+                continue
+            raise
+
+
+def sparql(query):
+    url = SPARQL + "?" + urllib.parse.urlencode({"query": query, "format": "json"})
+    _, body = http_get(url, accept="application/sparql-results+json", tries=2)
+    return json.loads(body)["results"]["bindings"]
+
+
+def qid(uri):
+    return uri.rsplit("/", 1)[-1]
+
+
+def cached(name, fn):
+    path = os.path.join(CACHE, name)
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    result = fn()
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(result, f, ensure_ascii=False)
+    return result
+
+
+# ---------- 1. Candidati ----------
+
+def candidates_query(occs):
+    values = " ".join("wd:" + o for o in occs)
+    return f"""
+SELECT DISTINCT ?p ?sl WHERE {{
+  VALUES ?occ {{ {values} }}
+  ?p wdt:P106 ?occ ; wdt:P31 wd:Q5 ; wikibase:sitelinks ?sl .
+  FILTER(?sl > {MIN_SITELINKS})
+}}"""
+
+
+def fetch_candidates():
+    # Una query unica per le tre occupazioni impiega ~60 secondi, proprio il limite di
+    # Wikidata (60 s di calcolo al minuto): la dividiamo per occupazione, con una pausa
+    # tra una e l'altra, e uniamo i risultati togliendo i duplicati.
+    log("1) Chiedo a Wikidata i candidati, un'occupazione alla volta (qualche minuto)...")
+    rows = []
+    for n, occ in enumerate(ACTING):
+        if n:
+            time.sleep(60)
+        log(f"   occupazione {occ}...")
+        rows += cached(f"candidates_{occ}.json", lambda: sparql(candidates_query([occ])))
+    best = {}
+    for r in rows:  # togliamo i duplicati
+        q, sl = qid(r["p"]["value"]), int(r["sl"]["value"])
+        best[q] = max(sl, best.get(q, 0))
+    return best
+
+
+# ---------- 2. Dettagli ----------
+# Per i dettagli usiamo l'API "wbgetentities" di Wikidata (50 schede per richiesta):
+# e' molto piu' leggera del motore SPARQL e non consuma il suo limite di calcolo.
+
+API = "https://www.wikidata.org/w/api.php"
+
+
+def get_entities(ids, props, tag):
+    """Scarica le schede Wikidata di una lista di ID, 50 alla volta, con cache."""
+    out = {}
+    ids = sorted(set(ids))
+    for i in range(0, len(ids), 50):
+        batch = ids[i:i + 50]
+        name = f"{tag}_{i // 50:03d}.json"
+        path = os.path.join(CACHE, name)
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            if set(data) >= set(batch):
+                out.update(data)
+                continue
+        url = API + "?" + urllib.parse.urlencode({
+            "action": "wbgetentities", "ids": "|".join(batch), "props": props,
+            "languages": "it|en", "languagefallback": "0", "sitefilter": "enwiki|itwiki",
+            "format": "json", "formatversion": "2", "maxlag": "5"})
+        _, body = http_get(url)
+        data = json.loads(body).get("entities", {})
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        out.update(data)
+        log(f"   {tag}: {min(i + 50, len(ids))}/{len(ids)}")
+        time.sleep(1 / REQUESTS_PER_SECOND)
+    return out
+
+
+def label(ent):
+    labels = (ent or {}).get("labels", {})
+    for lang in ("it", "en"):
+        if lang in labels:
+            return labels[lang]["value"]
+    return None
+
+
+def claim_values(ent, prop):
+    """Valori di una proprieta', prima quelli 'preferiti', senza quelli 'deprecati'."""
+    claims = [c for c in (ent or {}).get("claims", {}).get(prop, []) if c.get("rank") != "deprecated"]
+    claims.sort(key=lambda c: c.get("rank") != "preferred")
+    vals = []
+    for c in claims:
+        dv = c.get("mainsnak", {}).get("datavalue")
+        if dv:
+            vals.append(dv["value"])
+    return vals
+
+
+def fetch_details(qids):
+    persons = get_entities(qids, "labels|claims|sitelinks/urls", "persons")
+
+    place_ids, occ_ids = set(), set()
+    for ent in persons.values():
+        place_ids.update(v["id"] for v in claim_values(ent, "P19"))
+        occ_ids.update(v["id"] for v in claim_values(ent, "P106"))
+    log("   luoghi di nascita...")
+    places = get_entities(place_ids, "labels|claims", "places")
+    country_ids = {v["id"] for e in places.values() for v in claim_values(e, "P17")[:1]}
+    log("   nomi di stati e occupazioni...")
+    names = get_entities(country_ids | occ_ids, "labels", "labels")
+
+    people = {}
+    for q, ent in persons.items():
+        if "missing" in ent:
+            continue
+        p = {"places": {}, "occ": {}}
+        p["nameIt"] = (ent.get("labels", {}).get("it") or {}).get("value")
+        p["nameEn"] = (ent.get("labels", {}).get("en") or {}).get("value")
+        for key, prop in (("birth", "P569"), ("death", "P570")):
+            vals = claim_values(ent, prop)
+            if vals and isinstance(vals[0], dict):
+                p[key] = vals[0].get("time", "").lstrip("+")
+        imgs = claim_values(ent, "P18")
+        if imgs:
+            p["image"] = imgs[0]
+        for site, key in (("enwiki", "enwiki"), ("itwiki", "itwiki")):
+            sl = ent.get("sitelinks", {}).get(site)
+            if sl:
+                p[key] = sl.get("url") or f"https://{site[:2]}.wikipedia.org/wiki/" + urllib.parse.quote(sl["title"].replace(" ", "_"))
+        # solo il luogo di nascita: il primo che ha coordinate
+        for v in claim_values(ent, "P19"):
+            pl = places.get(v["id"])
+            coords = claim_values(pl, "P625")
+            if coords:
+                c = coords[0]
+                countries = claim_values(pl, "P17")
+                p["places"][v["id"]] = {
+                    "coord": f"Point({c['longitude']} {c['latitude']})",
+                    "name": label(pl),
+                    "country": label(names.get(countries[0]["id"])) if countries else None,
+                }
+                break
+        for v in claim_values(ent, "P106"):
+            p["occ"].setdefault(v["id"], label(names.get(v["id"])) or v["id"])
+        people[q] = p
+    return people
+
+
+def parse_point(wkt):
+    # "Point(lon lat)"
+    try:
+        lon, lat = wkt[wkt.index("(") + 1: wkt.index(")")].split()
+        return round(float(lon), 5), round(float(lat), 5)
+    except (ValueError, IndexError):
+        return None
+
+
+def year(date):
+    if not date:
+        return None
+    try:
+        return -int(date[1:5]) if date.startswith("-") else int(date[:4])
+    except ValueError:
+        return None
+
+
+def wiki_title(url):
+    return urllib.parse.unquote(url.rsplit("/wiki/", 1)[-1]) if url else None
+
+
+# ---------- 3. Visite Wikipedia ----------
+
+def last_12_months():
+    today = datetime.date.today()
+    end = today.replace(day=1) - datetime.timedelta(days=1)          # fine mese scorso
+    start = (end.replace(day=1) - datetime.timedelta(days=330)).replace(day=1)
+    return start.strftime("%Y%m01") + "00", end.strftime("%Y%m%d") + "00"
+
+
+def fetch_views(q, title, start, end):
+    path = os.path.join(VIEWS_CACHE, f"{q}.json")
+    if os.path.exists(path):
+        with open(path) as f:
+            return json.load(f)["views"], False
+    url = f"{PAGEVIEWS}/{urllib.parse.quote(title.replace(' ', '_'), safe='')}/monthly/{start}/{end}"
+    status, body = http_get(url)
+    views = sum(i["views"] for i in json.loads(body)["items"]) if status == 200 else 0
+    with open(path, "w") as f:
+        json.dump({"title": title, "start": start, "end": end, "views": views}, f)
+    return views, True
+
+
+# ---------- 4. Punteggio ----------
+
+def percentiles(values):
+    """Percentile 0-100 di ogni valore (i pari merito ricevono la stessa posizione media)."""
+    order = sorted(range(len(values)), key=lambda i: values[i])
+    ranks = [0.0] * len(values)
+    i = 0
+    while i < len(order):
+        j = i
+        while j + 1 < len(order) and values[order[j + 1]] == values[order[i]]:
+            j += 1
+        for k in range(i, j + 1):
+            ranks[order[k]] = (i + j) / 2
+        i = j + 1
+    n = max(len(values) - 1, 1)
+    return [100 * r / n for r in ranks]
+
+
+def main():
+    os.makedirs(VIEWS_CACHE, exist_ok=True)
+
+    sitelinks = cached("candidates.json", fetch_candidates)
+    log(f"   trovati {len(sitelinks)} candidati con piu' di {MIN_SITELINKS} Wikipedia")
+    top = sorted(sitelinks, key=lambda q: -sitelinks[q])[:N_CANDIDATES]
+
+    log(f"2) Scarico i dettagli dei primi {len(top)} (nome, luogo di nascita, foto, occupazioni)...")
+    people = fetch_details(top)
+
+    start, end = last_12_months()
+    log(f"3) Scarico le visite su Wikipedia inglese ({start[:6]}-{end[:6]})...")
+    views = {}
+    for n, q in enumerate(top, 1):
+        title = wiki_title(people.get(q, {}).get("enwiki"))
+        if not title:
+            views[q] = 0
+            continue
+        views[q], downloaded = fetch_views(q, title, start, end)
+        if downloaded:
+            time.sleep(1 / REQUESTS_PER_SECOND)
+        if n % 100 == 0:
+            log(f"   {n}/{len(top)}")
+
+    log("4) Calcolo il punteggio di fama...")
+    ps = percentiles([sitelinks[q] for q in top])
+    pv = percentiles([views[q] for q in top])
+    score = {q: (a + b) / 2 for q, a, b in zip(top, ps, pv)}
+
+    features, skipped = [], 0
+    for q in sorted(top, key=lambda q: -score[q]):
+        p = people.get(q)
+        if not p or not p["places"]:
+            skipped += 1  # niente luogo di nascita con coordinate
+            continue
+        place = p["places"][sorted(p["places"])[0]]
+        pt = parse_point(place["coord"])
+        if not pt:
+            skipped += 1
+            continue
+        acting = [lbl for o, lbl in p["occ"].items() if o in ACTING_ALL]
+        other = [lbl for o, lbl in p["occ"].items() if o not in ACTING_ALL]
+        img = p.get("image")
+        features.append({
+            "type": "Feature",
+            "geometry": {"type": "Point", "coordinates": list(pt)},
+            "properties": {
+                "id": q,
+                "rank": len(features) + 1,
+                "name": p.get("nameIt") or p.get("nameEn") or q,
+                "place": place.get("name") or "",
+                "country": place.get("country") or "",
+                "born": year(p.get("birth")),
+                "died": year(p.get("death")),
+                "image": urllib.parse.unquote(img.rsplit("/", 1)[-1]) if img else None,
+                "acting": acting,
+                "also": other[:6],
+                "enwiki": p.get("enwiki"),
+                "itwiki": p.get("itwiki"),
+                "sitelinks": sitelinks[q],
+                "views": views[q],
+                "score": round(score[q], 1),
+            },
+        })
+        if len(features) == N_FINAL:
+            break
+
+    out = os.path.join(DATA, "actors.geojson")
+    with open(out, "w", encoding="utf-8") as f:
+        json.dump({"type": "FeatureCollection",
+                   "generated": datetime.date.today().isoformat(),
+                   "features": features}, f, ensure_ascii=False, separators=(",", ":"))
+    log(f"5) Fatto! {len(features)} attori salvati in data/actors.geojson "
+        f"({skipped} saltati perche' senza luogo di nascita con coordinate).")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit("\nInterrotto. Rilancialo quando vuoi: ripartira' dalla cache.")

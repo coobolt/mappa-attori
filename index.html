@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Mappa degli attori</title>
+<meta name="description" content="I 1000 attori più famosi del mondo, ognuno nel suo luogo di nascita, su un globo interattivo.">
+<link rel="stylesheet" href="vendor/maplibre-gl/maplibre-gl.css">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="map" aria-label="Mappa del mondo con gli attori"></div>
+
+<header id="bar">
+  <h1>1000 attori nel mondo</h1>
+  <div id="search">
+    <input id="q" type="search" placeholder="Cerca un attore…" autocomplete="off" aria-label="Cerca un attore">
+    <ul id="results" role="listbox" hidden></ul>
+  </div>
+</header>
+
+<aside id="card" hidden>
+  <button id="close" aria-label="Chiudi">×</button>
+  <div id="card-body"></div>
+</aside>
+
+<p id="status">Caricamento della mappa…</p>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>
