@@ -20,6 +20,10 @@ Lo script scarica i candidati da Wikidata e le visite di Wikipedia degli ultimi 
 e scrive `data/actors.geojson`. Le risposte già scaricate restano in `data/cache`: se lo rilanci, non riscarica tutto.
 Per ricominciare da zero, cancella `data/cache`.
 
+**Nota:** la versione pubblicata ora usa solo il numero di Wikipedia, perché il servizio delle visite
+rifiutava le richieste dal computer cloud con cui è stata costruita (`--solo-sitelinks`).
+Per la classifica completa con le visite, lancia dal Mac `python3 scripts/fetch-actors`, senza opzioni.
+
 ### Come si calcola la fama
 
 - **Chi entra:** persone (Q5) che hanno tra le occupazioni attore (Q33999), attore cinematografico (Q10800557)

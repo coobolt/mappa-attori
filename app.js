@@ -189,7 +189,7 @@ function showActor(f) {
     also.length ? el('ul', { class: 'tags also' }, ...also.map((t) => el('li', {}, t))) : null,
     el('div', { class: 'stats' },
       el('div', {}, el('b', {}, fmt.format(p.sitelinks)), el('span', {}, 'Wikipedia in cui ha una pagina')),
-      el('div', {}, el('b', {}, compact.format(p.views)), el('span', {}, 'visite su Wikipedia inglese in 12 mesi'))),
+      p.views != null ? el('div', {}, el('b', {}, compact.format(p.views)), el('span', {}, 'visite su Wikipedia inglese in 12 mesi')) : null),
     el('p', { class: 'links' },
       p.itwiki ? el('a', { href: p.itwiki, target: '_blank', rel: 'noopener' }, 'Wikipedia IT') : null,
       p.enwiki ? el('a', { href: p.enwiki, target: '_blank', rel: 'noopener' }, 'Wikipedia EN') : null),

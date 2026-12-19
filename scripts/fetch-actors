@@ -4,6 +4,8 @@ Scarica i 1000 attori piu' famosi da Wikidata + statistiche di Wikipedia
 e li salva in data/actors.geojson.
 
 Uso (dalla cartella del progetto):   python3 scripts/fetch-actors
+Senza le visite di Wikipedia:         python3 scripts/fetch-actors --solo-sitelinks
+  (la classifica usa solo il numero di Wikipedia: utile se l'API delle visite rifiuta le richieste)
 
 Usa solo la libreria standard di Python: niente da installare.
 Le risposte vengono salvate in data/cache: se lo rilanci, non riscarica tutto.
@@ -35,7 +37,8 @@ ACTING_ALL = set(ACTING) | {"Q2259451", "Q2405480"}
 N_CANDIDATES = 3000
 N_FINAL = 1000
 MIN_SITELINKS = 30
-REQUESTS_PER_SECOND = 3
+REQUESTS_PER_SECOND = 3       # Wikidata
+PAGEVIEWS_PER_SECOND = 10     # statistiche di Wikipedia
 
 
 def log(*a):
@@ -294,24 +297,33 @@ def main():
     log(f"2) Scarico i dettagli dei primi {len(top)} (nome, luogo di nascita, foto, occupazioni)...")
     people = fetch_details(top)
 
+    only_sitelinks = "--solo-sitelinks" in sys.argv
     start, end = last_12_months()
-    log(f"3) Scarico le visite su Wikipedia inglese ({start[:6]}-{end[:6]})...")
-    views = {}
-    for n, q in enumerate(top, 1):
+    if only_sitelinks:
+        log("3) Salto le visite di Wikipedia (--solo-sitelinks).")
+        top_iter = []
+    else:
+        top_iter = top
+    if not only_sitelinks: log(f"3) Scarico le visite su Wikipedia inglese ({start[:6]}-{end[:6]})...")
+    views = {q: None for q in top}
+    for n, q in enumerate(top_iter, 1):
         title = wiki_title(people.get(q, {}).get("enwiki"))
         if not title:
             views[q] = 0
             continue
         views[q], downloaded = fetch_views(q, title, start, end)
         if downloaded:
-            time.sleep(1 / REQUESTS_PER_SECOND)
+            time.sleep(1 / PAGEVIEWS_PER_SECOND)
         if n % 100 == 0:
             log(f"   {n}/{len(top)}")
 
     log("4) Calcolo il punteggio di fama...")
     ps = percentiles([sitelinks[q] for q in top])
-    pv = percentiles([views[q] for q in top])
-    score = {q: (a + b) / 2 for q, a, b in zip(top, ps, pv)}
+    if only_sitelinks:
+        score = dict(zip(top, ps))
+    else:
+        pv = percentiles([views[q] for q in top])
+        score = {q: (a + b) / 2 for q, a, b in zip(top, ps, pv)}
 
     features, skipped = [], 0
     for q in sorted(top, key=lambda q: -score[q]):
@@ -355,6 +367,7 @@ def main():
     with open(out, "w", encoding="utf-8") as f:
         json.dump({"type": "FeatureCollection",
                    "generated": datetime.date.today().isoformat(),
+                   "method": "sitelinks" if only_sitelinks else "sitelinks+pageviews",
                    "features": features}, f, ensure_ascii=False, separators=(",", ":"))
     log(f"5) Fatto! {len(features)} attori salvati in data/actors.geojson "
         f"({skipped} saltati perche' senza luogo di nascita con coordinate).")
